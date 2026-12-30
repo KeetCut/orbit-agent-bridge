@@ -1,0 +1,11 @@
+[Unit]
+Description=orbit-memory-sync
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Projects/github/orbit-agent-bridge
+EnvironmentFile=%h/Projects/github/orbit-agent-bridge/.env
+Environment=PATH=%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin
+UMask=0077
+ExecStart=%h/Projects/github/orbit-agent-bridge/.venv/bin/python -u memory_sync.py
+Type=oneshot

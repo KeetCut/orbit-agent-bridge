@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+!.env.example
+*.log
+*.json*
+*.xml
+*.XML
+*.code
+raw/
+runs/
+state/
+owner.txt
+token
+MEMORY.md
+*.sqlite*

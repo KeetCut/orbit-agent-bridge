@@ -1,0 +1,15 @@
+[Unit]
+Description=orbit-agent
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/Projects/github/orbit-agent-bridge
+EnvironmentFile=%h/Projects/github/orbit-agent-bridge/.env
+Environment=PATH=%h/.local/bin:%h/.opencode/bin:/usr/local/bin:/usr/bin
+UMask=0077
+ExecStart=%h/Projects/github/orbit-agent-bridge/.venv/bin/python -u bot.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
