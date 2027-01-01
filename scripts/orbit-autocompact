@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Monitor Orbit and compact an idle conversation when a limit is reached."""
+import argparse
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import subprocess
+import time
+import urllib.request
+import uuid
+
+home = Path.home()
+state = Path(os.getenv("XDG_STATE_HOME", home / ".local/state")) / "orbit-agent-bridge"
+main_id = state / "main_conversation_id"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--status", action="store_true", help="только показать метрики")
+parser.add_argument("--dry-run", action="store_true", help="проверить условия без запуска agy")
+for key, default in [("max-turns", 32), ("max-images", 8), ("max-bytes", 400000), ("idle-min", 3)]:
+    parser.add_argument("--" + key, type=int, default=default, help="по умолчанию %(default)s")
+args = parser.parse_args()
+limits = dict(turns=args.max_turns, images=args.max_images, bytes=args.max_bytes)
+if min(*limits.values(), args.idle_min) < 1:
+    parser.error("Пороги должны быть положительными")
+
+
+def run_state(cid):
+    addr = os.getenv("ANTIGRAVITY_LS_ADDRESS")
+    token = os.getenv("ANTIGRAVITY_CSRF_TOKEN")
+    if not (addr and token):
+        return "logs"
+    request = urllib.request.Request(
+        f"http://{addr}/product.v1.ConversationService/GetConversation",
+        json.dumps({"conversationId": cid}).encode(),
+        {"Content-Type": "application/json", "Connect-Protocol-Version": "1",
+         "x-antigravity-csrf-token": token})
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            data = json.load(response)
+        if data.get("id") == cid:
+            return data.get("state", {}).get("runState", "unknown")
+    except (OSError, ValueError):
+        logging.warning("GetConversation unavailable")
+    return "unknown"
+
+
+def measure(path):
+    turns = images = size = offset = 0
+    with path.open("rb") as stream:
+        for line in stream:
+            event = json.loads(line)
+            kind = event["type"]
+            if kind in ("CHECKPOINT", "CONTEXT_SUMMARY", "COMPACTION") and event.get("status") == "DONE":
+                offset = stream.tell()
+                turns = images = size = 0
+                continue
+            size += len(line)
+            turns += kind == "USER_INPUT"
+            images += sum(m.get("mime_type", "").startswith("image/") for m in event.get("media", []))
+    return dict(turns=turns, images=images, bytes=size, checkpoint_offset=offset)
+
+
+def snapshot(cid, path):
+    before = path.stat()
+    metrics = measure(path)
+    run = run_state(cid)
+    latest = max(p.stat().st_mtime for p in path.parent.rglob("*") if p.is_file())
+    after = path.stat()
+    now = time.time()
+    idle = (now - after.st_mtime) / 60
+    stable = (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size)
+    needed = any(metrics[key] >= limit for key, limit in limits.items())
+    safe = (stable and idle >= args.idle_min and now - latest >= args.idle_min * 60
+            and run in ("logs", "RUN_STATE_IDLE") and main_id.read_text().strip() == cid)
+    return dict(metrics, conversation_id=cid, timestamp=now, idle_minutes=round(idle, 2),
+                run_state=run, needed=needed, ready=needed and safe, limits=limits,
+                idle_min=args.idle_min)
+
+
+def report(m, action):
+    m["action"] = action
+    tmp = state / "compact_state.json.tmp"
+    tmp.write_text(json.dumps(m, indent=2) + "\n")
+    tmp.replace(state / "compact_state.json")
+    logging.info("%s", json.dumps(m))
+    print(f"{m['conversation_id']} | ходов {m['turns']} | картинок {m['images']} | "
+          f"{m['bytes']/1024:.1f} КиБ | простой {m['idle_minutes']} мин | {m['run_state']} | "
+          f"нужен компакт {'да' if m['needed'] else 'нет'} | запуск {'да' if m['ready'] else 'нет'} | {action}")
+
+
+def main():
+    cid = str(uuid.UUID(main_id.read_text().strip()))
+    path = home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl"
+    m = snapshot(cid, path)
+    if args.status or args.dry_run or not m["ready"]:
+        report(m, "dry-run" if args.dry_run else "status" if args.status else "skip")
+        return
+    logging.info("compact %s", cid)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+    # Print mode rejects --server. Only a new completed checkpoint confirms success.
+    result = subprocess.run(["agy", "--conversation", cid, "-p", "/compact"],
+                            cwd=os.getenv("ORBIT_WORKDIR", home), env=env, capture_output=True, timeout=300)
+    updated = snapshot(cid, path)
+    success = result.returncode == 0 and updated["checkpoint_offset"] > m["checkpoint_offset"]
+    report(updated, "compacted" if success else "unconfirmed")
+    return 0 if success else 1
+
+
+os.umask(0o077)
+state.mkdir(parents=True, exist_ok=True)
+logging.basicConfig(filename=state / "autocompact.log", level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(message)s")
+with (state / "autocompact.lock").open("a") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        logging.info("locked")
+        raise SystemExit("Уже запущено")
+    try:
+        raise SystemExit(main())
+    except Exception as error:
+        logging.exception("autocompact failed")
+        raise SystemExit(str(error))

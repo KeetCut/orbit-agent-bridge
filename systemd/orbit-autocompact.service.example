@@ -1,0 +1,10 @@
+[Unit]
+Description=Orbit Auto-Compact for shared Antigravity conversation
+After=default.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=330
+EnvironmentFile=-%h/Projects/github/orbit-agent-bridge/.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/Projects/github/orbit-agent-bridge/scripts/orbit-autocompact

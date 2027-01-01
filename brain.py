@@ -15,6 +15,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any
@@ -32,7 +33,7 @@ PROJECTS = os.getenv("ORBIT_PROJECTS", "рабочие проекты")
 WORKDIR = pathlib.Path(os.getenv("ORBIT_WORKDIR", pathlib.Path.home()))
 MEMORY_FILE = pathlib.Path(os.getenv("ORBIT_MEMORY_FILE", WORKDIR / "MEMORY.md"))
 
-ALLOWED_MODES = ("auto", "agy", "deepseek")
+ALLOWED_MODES = ("auto", "agy", "deepseek", "codex")
 DEEPSEEK_MODEL = "deepseek/deepseek-flash"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -169,7 +170,7 @@ class OrbitBrain:
             digest = self._format_recent_context(pending, max_chars=2500)
             prefix_parts.append(
                 "Синхронизация контекста: пока ты был недоступен, на последние сообщения в Telegram "
-                f"отвечал резервный DeepSeek 1214:\n{digest}"
+                f"отвечали другие модели:\n{digest}"
             )
 
         prompt = f"[Telegram {BOT_NAME}] {user_text}"
@@ -229,6 +230,36 @@ class OrbitBrain:
 
         detail = stderr or stdout or f"exit code {proc.returncode}"
         raise BrainError(detail[:300])
+
+    def _run_codex(self, user_text: str) -> str:
+        try:
+            memory = MEMORY_FILE.read_text(encoding="utf-8") if MEMORY_FILE.exists() else ""
+            if len(memory) > 4000:
+                memory = memory[:1500] + "\n…\n" + memory[-2500:]
+            prompt = (
+                f"Ответь владельцу {BOT_NAME} кратко на русском. Не раскрывай секреты.\n"
+                f"Справка из MEMORY.md:\n{memory}\n"
+                f"Недавний диалог:\n{self._format_recent_context(self._read_recent(4))}\n"
+                f"Текущее сообщение владельца:\n{user_text}"
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                output = pathlib.Path(tmp) / "reply.txt"
+                proc = subprocess.run(
+                    ["codex", "exec", "--ephemeral", "--skip-git-repo-check",
+                     "-s", "workspace-write", "-C", self.cwd, "--output-last-message", str(output), "-"],
+                    cwd=self.cwd, input=prompt, encoding="utf-8", timeout=300,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                if proc.returncode:
+                    raise BrainError(f"Codex завершился с кодом {proc.returncode}")
+                answer = strip_ansi(output.read_text(encoding="utf-8")).strip() if output.exists() else ""
+                if not answer:
+                    raise BrainError("Codex вернул пустой ответ")
+                return answer
+        except subprocess.TimeoutExpired as exc:
+            raise BrainError("Codex не ответил за 300 секунд") from exc
+        except OSError as exc:
+            raise BrainError(f"Ошибка Codex: {exc.strerror}") from exc
 
     def _run_deepseek(self, user_text: str, fallback_reason: str | None = None) -> str:
         exe = shutil.which("opencode") or "/usr/bin/opencode"
@@ -297,11 +328,13 @@ class OrbitBrain:
             mode = self.get_mode()
             ts = time.strftime("%Y-%m-%d %H:%M")
 
-            if mode == "deepseek":
-                reply = self._run_deepseek(user_text, fallback_reason=None)
-                entry = {"ts": ts, "brain": "deepseek", "user": user_text, "reply": reply}
+            if mode in ("codex", "deepseek"):
+                reply = self._run_codex(user_text) if mode == "codex" else self._run_deepseek(user_text)
+                entry = {"ts": ts, "brain": mode, "user": user_text, "reply": reply}
                 self._append_jsonl(RECENT_LOG_FILE, entry)
                 self._append_jsonl(PENDING_SYNC_FILE, entry, max_lines=10)
+                if mode == "codex":
+                    return reply, mode
                 return f"⚡ [DeepSeek 1214]\n\n{reply}", "deepseek"
 
             if mode == "agy":

@@ -17,6 +17,7 @@ import pathlib
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -179,6 +180,10 @@ def build_menu_markup(brain: OrbitBrain, confirm_new: bool = False) -> dict:
             {"text": mark("⚡ DeepSeek", mode == "deepseek"), "callback_data": "brain:deepseek"},
         ],
         [
+            {"text": "⚡ Пульс проектов", "callback_data": "act:pulse"},
+            {"text": mark("🤖 Мозг: Codex", mode == "codex"), "callback_data": "brain:codex"},
+        ],
+        [
             {"text": "💾 Обновить память", "callback_data": "act:remember"},
             {"text": "📖 Читать MEMORY", "callback_data": "act:show_mem"},
         ],
@@ -239,10 +244,11 @@ def run() -> None:
             "setMyCommands",
             commands=[
                 {"command": "menu", "description": "Пульт управления с кнопками"},
+                {"command": "pulse", "description": "Пульс проектов за 24 ч или /pulse 48"},
                 {"command": "status", "description": "Статус главного чата и мозгов"},
                 {"command": "heal", "description": "Диагностика ПК, сервисов и сайтов"},
                 {"command": "remember", "description": "Обновить вечную память (или /remember факт)"},
-                {"command": "brain", "description": "Режим мозга: auto, agy или deepseek"},
+                {"command": "brain", "description": "Режим мозга: auto, agy, deepseek или codex"},
                 {"command": "whisper", "description": "Модель голоса: base, small или medium"},
                 {"command": "new", "description": "Сохранить память и освежить главный чат"},
             ],
@@ -278,6 +284,40 @@ def run() -> None:
             if reply_markup and i == len(chunks) - 1:
                 kw["reply_markup"] = reply_markup
             api("sendMessage", **kw)
+
+    pulse_lock = threading.Lock()
+
+    def pulse_worker(hours: int) -> None:
+        try:
+            try:
+                result = subprocess.run(
+                    [os.environ.get("ORBIT_PULSE_BIN") or str(pathlib.Path(WORKDIR).resolve() / "bin/orbit-pulse"), "--hours", str(hours)],
+                    cwd=WORKDIR, capture_output=True, encoding="utf-8", errors="replace", timeout=180,
+                )
+                if result.returncode and not result.stdout.strip():
+                    report = f"orbit-pulse завершился с кодом {result.returncode}."
+                else:
+                    report = result.stdout.strip() or "Пульс не вернул данных."
+            except subprocess.TimeoutExpired:
+                report = "Пульс не собрался за 180 секунд."
+            except OSError as exc:
+                report = f"Проверь ORBIT_PULSE_BIN: {exc.strerror}"
+            send(report)
+        except Exception as exc:
+            print("Ошибка пульса:", redact(exc), flush=True)
+        finally:
+            pulse_lock.release()
+
+    def start_pulse(hours: int = 24) -> None:
+        if not pulse_lock.acquire(blocking=False):
+            send("Пульс уже собирается.")
+            return
+        try:
+            send("Собираю пульс...")
+            threading.Thread(target=pulse_worker, args=(hours,), daemon=True).start()
+        except Exception:
+            pulse_lock.release()
+            raise
 
     def send_menu() -> None:
         send(build_menu_text(brain), reply_markup=build_menu_markup(brain))
@@ -328,6 +368,11 @@ def run() -> None:
                     edit_menu(msg_id)
             else:
                 ack("Неизвестный режим")
+            return
+
+        if data == "act:pulse":
+            ack()
+            start_pulse()
             return
 
         if data == "act:status":
@@ -439,6 +484,16 @@ def run() -> None:
 
                 if text in ("/start", "/menu"):
                     send_menu()
+                    continue
+
+                if text.split(maxsplit=1)[:1] == ["/pulse"]:
+                    parts = text.split()
+                    if len(parts) == 1:
+                        start_pulse()
+                    elif len(parts) == 2 and re.fullmatch(r"[1-9][0-9]{0,8}", parts[1]):
+                        start_pulse(int(parts[1]))
+                    else:
+                        send("Укажи число часов, например /pulse 48.")
                     continue
 
                 if text == "/status":

@@ -20,7 +20,7 @@ Telegram bridge to a shared local AI CLI server. One private chat drives the sam
                             v              v
                  ┌──────────────────┐   ┌────────────────────┐
                  │ faster-whisper   │   │  brain.py          │
-                 │ local CPU int8   │   │  mode: auto|agy|ds │
+                 │ local CPU int8   │   │  auto|agy|ds|codex │
                  │ base/small/medium│   └─────┬────────┬─────┘
                  └────────┬─────────┘         │        │
                           │ transcript        │        │ fallback
@@ -164,6 +164,27 @@ systemctl --user enable --now orbit-memory-sync.timer
 journalctl --user -u orbit-agent.service -f
 ```
 
+## Optional Codex and project reports
+
+Run `codex` once as the user running the bot and sign in. Set `ORBIT_WORKDIR` to a dedicated workspace. The default is your home directory, which is too broad for most deployments. Ensure the service can find the CLI on PATH. Select `/brain codex` or use the menu. Each message starts an ephemeral `codex exec` in workspace-write mode with a 300-second timeout. The prompt includes up to 4,000 characters from the memory file and the last four exchanges. Keep credentials out of both. Replies enter the recent log and pending sync for the next primary-agent turn. Auto mode still falls back to DeepSeek.
+
+`/pulse` runs your own report executable in a background thread. Set `ORBIT_PULSE_BIN` to its absolute path or install it at `$ORBIT_WORKDIR/bin/orbit-pulse`. The bridge passes `--hours N`, forwards stdout to the owner, allows one report at a time and waits up to 180 seconds. Only print content suitable for Telegram. Project sources and chat credentials stay outside the repository. You can test with this example in a Git workspace.
+
+```sh
+#!/bin/sh
+set -eu
+[ "$1" = "--hours" ]
+git log --since="$2 hours ago" --format='%h %s' -20
+```
+
+## Standalone CLI helpers
+
+These optional scripts run independently of the Telegram menu.
+
+- `python3 scripts/ai-route --status` displays remaining quotas from Omarchy usage JSON. Preview a routing decision with `python3 scripts/ai-route --dry-run --task code "review this module"`. Code, ops and PoE tasks go to Codex when both Codex windows have at least 20% remaining. All other cases, including missing quota data, use DeepSeek through OpenCode. Omitting `--dry-run` sends the prompt to the selected provider. The delegation log records timing and exit status without the prompt.
+- `python3 scripts/orbit-autocompact --dry-run` checks the shared Antigravity conversation and writes local metrics. The default thresholds are 32 turns, 8 images or 400,000 bytes since the last checkpoint. The helper waits for at least 3 idle minutes and a stable transcript. Without the flag it can run `/compact` and checks for a new completed checkpoint. It requires the Antigravity CLI transcript layout under `~/.gemini/antigravity-cli/brain`.
+- To schedule the check, review the paths in both `systemd/orbit-autocompact.*.example` files, copy them to `~/.config/systemd/user/` without the `.example` suffix, run `systemctl --user daemon-reload` and enable `orbit-autocompact.timer` with `systemctl --user enable --now orbit-autocompact.timer`. It checks every 15 minutes.
+
 ## Commands
 
 | Command | Action |
@@ -173,12 +194,13 @@ journalctl --user -u orbit-agent.service -f
 | `/status` | Conversation id, active brain mode, CLI availability, whisper model, memory mtime. |
 | `/heal` | Diagnostics: user units, CLI server status, disk usage, endpoint checks. |
 | `/heal restart` | Restart the primary CLI server, then run diagnostics. |
-| `/brain` | Show the menu; `/brain auto\|agy\|deepseek` switches mode. |
+| `/brain` | Show the menu; `/brain auto\|agy\|deepseek\|codex` switches mode. |
+| `/pulse [hours]` | Run the configured project report. Defaults to 24 hours. |
 | `/whisper` | Show model; `/whisper base\|small\|medium` switches it (loaded lazily). |
 | `/remember` | Sync new dialogue into `MEMORY.md`; `/remember <fact>` forces an explicit fact. |
 | `/new` | Sync memory, then clear the shared conversation id for a clean chat. |
 
-Inline buttons map to the same actions: Status, Diagnostics, Auto / AGY / DeepSeek, Refresh memory, Read memory, Restart server, Cycle whisper model, and Refresh chat (two-step confirm).
+Inline buttons map to the same actions: Status, Diagnostics, Auto / AGY / DeepSeek / Codex, Project report, Refresh memory, Read memory, Restart server, Cycle whisper model, and Refresh chat (two-step confirm).
 
 ## Layout
 
